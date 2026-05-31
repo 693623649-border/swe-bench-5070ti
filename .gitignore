@@ -1,0 +1,12 @@
+tools/
+models/
+runs/
+logs/
+external/
+openhands-benchmarks/
+.llama-server.pid
+*.partial
+*.tmp
+*.log
+.env
+

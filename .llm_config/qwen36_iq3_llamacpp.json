@@ -1,0 +1,9 @@
+{
+  "model": "openai/qwen3.6-27b-iq3xxs",
+  "base_url": "http://host.docker.internal:8080/v1",
+  "api_key": "local-llm",
+  "temperature": 0.2,
+  "top_p": 0.95,
+  "max_tokens": 16384
+}
+

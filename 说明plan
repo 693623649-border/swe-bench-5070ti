@@ -1,0 +1,871 @@
+这个方案整体是 **可行的本机实验方案**，但它不是“轻松跑分方案”，而是一个 **工程上比较重的本地 SWE-bench Verified 评测流水线**。它的核心目标是：
+
+> 在你的 5070 Ti 本机上，用低比特 Qwen3.6-27B GGUF 当代码 Agent 的大脑，让 OpenHands 去解决 SWE-bench Verified 的 500 个真实 GitHub issue，然后用 SWE-bench 官方 harness 验证生成 patch 是否真的修复问题。
+
+我按模块给你拆解。
+
+---
+
+# 1. 这个方案的整体链路
+
+方案可以分成 4 层：
+
+```text
+Windows:
+  llama.cpp / llama-server
+  加载 Qwen3.6-27B-UD-IQ3_XXS.gguf
+  开 OpenAI-compatible API
+
+WSL2:
+  OpenHands Benchmarks
+  调用 Windows 侧的本地模型 API
+
+Docker:
+  为每个 SWE-bench Verified instance 启动隔离环境
+  clone repo / 安装依赖 / 运行测试
+
+SWE-bench harness:
+  应用 OpenHands 生成的 patch
+  跑测试
+  输出 resolved / failed
+```
+
+这个设计的好处是：**模型推理放在 Windows 侧直接吃 5070 Ti；评测环境放在 WSL2 + Docker，避免 Windows 原生 Python/Docker 环境混乱。**
+
+SWE-bench 的官方评测逻辑就是把模型生成的 patch 应用到真实 repo，然后在 Docker 容器里运行测试，判断 issue 是否被解决；预测文件通常需要包含 `instance_id`、`model_name_or_path`、`model_patch` 三个字段。([SWE-bench][1])
+
+---
+
+# 2. 这个方案为什么选 SWE-bench Verified？
+
+SWE-bench Verified 是 SWE-bench 的人工验证子集，包含 **500 个 test Issue-Pull Request pairs**，任务是让系统根据 issue 和代码仓库生成修复 patch，并通过 unit test 验证。([Hugging Face][2])
+
+相比完整 SWE-bench，Verified 更适合本机实验，因为：
+
+```text
+完整 SWE-bench：2294 题，时间成本太高
+Verified：500 题，质量更高，规模仍然足够有代表性
+Lite：300 题，更适合 first baseline
+```
+
+所以这个方案选择 Verified 是合理的。但如果你第一次跑，我仍建议先跑：
+
+```text
+1-2 个 smoke instance
+→ 10 个 selected instances
+→ 50 个 subset
+→ 最后再跑 500 全量
+```
+
+不要第一次就直接跑全量。
+
+---
+
+# 3. 为什么模型放 Windows，OpenHands 放 WSL2？
+
+这是一个比较现实的折中。
+
+## Windows 侧负责模型推理
+
+因为你显卡驱动、CUDA、llama.cpp CUDA 版更容易直接在 Windows 侧调试：
+
+```text
+llama-server.exe
++ Qwen3.6-27B-UD-IQ3_XXS.gguf
++ RTX 5070 Ti
+```
+
+这样启动后，Windows 侧会开一个本地 API：
+
+```text
+http://0.0.0.0:8080/v1
+```
+
+WSL2 或 Docker 容器通过：
+
+```text
+http://host.docker.internal:8080/v1
+```
+
+访问它。
+
+## WSL2 侧负责工程评测
+
+OpenHands、SWE-bench、Docker、Python 依赖都放在 WSL2 里更合理。OpenHands Benchmarks 官方仓库本身就是一个 benchmark evaluation infrastructure，支持 SWE-Bench、SWE-Bench Pro、GAIA 等任务，并要求先 `make build` 构建环境。([GitHub][3])
+
+这个分工是对的：
+
+```text
+Windows = GPU 推理服务
+WSL2    = Python / OpenHands / benchmark orchestration
+Docker  = 隔离评测环境
+```
+
+---
+
+# 4. 模型选择：UD-IQ3_XXS 的意义
+
+你选的是：
+
+```text
+Qwen3.6-27B-UD-IQ3_XXS.gguf
+```
+
+这表示：
+
+```text
+Qwen3.6-27B  = 27B 参数代码模型
+GGUF         = llama.cpp 本地推理格式
+UD           = Unsloth Dynamic 量化
+IQ3          = 约 3-bit 重要性感知量化
+XXS          = 极小体积版本
+```
+
+这个版本大约 12GB，适合 16GB 显存卡强行跑 27B 模型。Qwen3.6-27B 官方模型卡报告了 SWE-bench Verified 77.2 和 SWE-bench Pro 53.5 等 coding-agent 指标，但这些是官方 agent/scaffold/上下文设置下的结果，不能直接等同于本地 GGUF IQ3 量化结果。([Hugging Face][4])
+
+所以这个方案里说：
+
+> Qwen 官方 77.2 不应直接对比。
+
+这个判断是对的。
+
+因为你本地环境有这些差异：
+
+```text
+官方：高精度 / 长上下文 / 内部 agent scaffold
+你本地：IQ3 低比特 / llama.cpp / 24K context / OpenHands scaffold / 单卡 5070 Ti
+```
+
+这几项都会显著影响结果。
+
+---
+
+# 5. llama-server 启动命令解读
+
+方案里的命令是：
+
+```powershell
+llama-server.exe -m D:\models\qwen3.6\Qwen3.6-27B-UD-IQ3_XXS.gguf `
+  --alias qwen3.6-27b-iq3xxs `
+  --host 0.0.0.0 --port 8080 --api-key local-llm `
+  -ngl auto -fa on -c 24576 -ctk q4_0 -ctv q4_0 `
+  --parallel 1 -b 1024 -ub 256 --no-mmproj
+```
+
+逐项解释如下。
+
+## `-m`
+
+指定 GGUF 模型路径。
+
+```text
+D:\models\qwen3.6\Qwen3.6-27B-UD-IQ3_XXS.gguf
+```
+
+这就是模型权重文件。
+
+---
+
+## `--alias qwen3.6-27b-iq3xxs`
+
+给模型服务起一个别名。
+之后 OpenHands 配置里就可以写：
+
+```json
+"model": "openai/qwen3.6-27b-iq3xxs"
+```
+
+这是为了让 OpenAI-compatible API 的模型名和实际服务匹配。
+
+---
+
+## `--host 0.0.0.0 --port 8080`
+
+让服务监听所有网卡的 8080 端口。
+
+这样 WSL2 / Docker 容器可以通过：
+
+```text
+host.docker.internal:8080
+```
+
+访问 Windows 侧模型服务。
+
+---
+
+## `--api-key local-llm`
+
+给本地服务加一个简单 API key。
+
+OpenHands 配置里对应：
+
+```json
+"api_key": "local-llm"
+```
+
+这个 key 不是 OpenAI key，只是本地 llama-server 的访问令牌。
+
+---
+
+## `-ngl auto`
+
+意思是自动决定 GPU offload 层数。
+但这里要注意：**不同 llama.cpp build 对 `auto` 的支持可能不同**。如果报错，改成：
+
+```powershell
+-ngl 99
+```
+
+更稳。
+
+---
+
+## `-fa on`
+
+开启 Flash Attention。
+
+这个对长上下文很重要，可以降低 attention 计算成本和部分显存压力。
+
+---
+
+## `-c 24576`
+
+上下文长度设为 24K tokens。
+
+这点是整个方案的关键。SWE-bench / OpenHands 需要把 issue、文件内容、工具调用日志、测试失败日志放进上下文。4K/8K 往往不够，24K 是一个比较现实的本地折中。
+
+但也要注意：
+
+```text
+24K context + 27B 模型 + 16GB 显存 = 很紧
+```
+
+所以它配套用了 KV cache 量化。
+
+---
+
+## `-ctk q4_0 -ctv q4_0`
+
+这两个是 **KV cache 量化**：
+
+```text
+-ctk q4_0 = key cache 用 q4_0
+-ctv q4_0 = value cache 用 q4_0
+```
+
+这能显著降低长上下文 KV cache 的显存占用。
+
+代价是：
+
+```text
+长上下文记忆质量可能下降
+代码细节引用可能变差
+复杂 patch 生成可能更不稳定
+```
+
+但在 16GB 显存上跑 24K context，KV cache 量化几乎是必须的。
+
+---
+
+## `--parallel 1`
+
+只开 1 个并行请求 slot。
+
+这是正确的。SWE-bench 本机评测不是高并发聊天，而是长时间 agent 任务。`parallel > 1` 会明显增加 KV cache 和显存压力。
+
+---
+
+## `-b 1024 -ub 256`
+
+这两个影响 prompt processing 的 batch / micro-batch。
+
+```text
+-b 1024  = batch size
+-ub 256  = micro batch size
+```
+
+如果 OOM，方案里建议降到：
+
+```text
+-b 512 -ub 128
+```
+
+这个降级顺序合理。
+
+---
+
+## `--no-mmproj`
+
+禁用 multimodal projector。
+
+llama.cpp 文档说明，多模态模型可以用 `--no-mmproj` 禁用 multimodal projector；如果用本地 `-m model.gguf`，通常只有你显式提供 `--mmproj file.gguf` 时才会加载多模态 projector。([GitHub][5])
+
+所以这里 `--no-mmproj` 的意义是：**确保只跑文本模型部分，避免不必要显存占用。**
+
+如果你的 llama.cpp build 不识别这个参数，去掉也可以。
+
+---
+
+# 6. 这个方案最重要的隐含问题：`max_tokens=16384` 太激进
+
+OpenHands 配置里写：
+
+```json
+"max_tokens": 16384
+```
+
+这个参数是最大输出 tokens。
+但你的 llama-server 总上下文只有：
+
+```text
+-c 24576
+```
+
+如果允许输出 16K，那么留给输入 prompt 的空间只有大约：
+
+```text
+24576 - 16384 = 8192 tokens
+```
+
+这对 OpenHands/SWE-bench 可能反而不够，因为 agent 输入里要放：
+
+```text
+issue
+repo 文件片段
+工具调用历史
+shell 输出
+测试日志
+之前的 patch 尝试
+```
+
+所以我建议改成：
+
+```json
+"max_tokens": 4096
+```
+
+或者最多：
+
+```json
+"max_tokens": 8192
+```
+
+更合理的配置是：
+
+```json
+{
+  "model": "openai/qwen3.6-27b-iq3xxs",
+  "base_url": "http://host.docker.internal:8080/v1",
+  "api_key": "local-llm",
+  "temperature": 0.2,
+  "top_p": 0.95,
+  "max_tokens": 4096
+}
+```
+
+如果发现 patch 经常被截断，再升到：
+
+```json
+"max_tokens": 8192
+```
+
+不要一开始就 16384。
+
+---
+
+# 7. Docker Desktop 资源配置解读
+
+方案要求：
+
+```text
+Docker Desktop 至少 8 CPU
+20GB RAM
+150GB 虚拟磁盘
+```
+
+这个判断总体合理。
+
+SWE-bench 评测会为不同 repo 构建/拉取 Docker 镜像，并在容器里安装依赖、应用 patch、跑测试。官方 SWE-bench 评测也是容器化执行，以保证不同平台结果一致。([SWE-bench][1])
+
+但你机器如果只有 32GB 内存，要注意：
+
+```text
+Windows 系统本身：占几 GB
+llama-server：模型 mmap + runtime + 显存映射
+WSL2：Python/OpenHands
+Docker Desktop：20GB
+浏览器/IDE/后台程序
+```
+
+这会很紧。
+
+我的建议：
+
+```text
+第一次 smoke test:
+  Docker RAM 16GB 也可以试
+
+跑大规模:
+  Docker RAM 20GB 起步
+  如果频繁 OOM，给 24GB，但 Windows 侧要尽量关闭程序
+```
+
+如果系统总内存只有 32GB，全量跑 500 题时很可能出现：
+
+```text
+Docker OOM
+WSL 卡死
+Windows 交换分区狂用
+llama-server 掉速
+```
+
+所以最好关闭：
+
+```text
+浏览器
+IDE
+游戏客户端
+视频软件
+其他占显存/内存程序
+```
+
+---
+
+# 8. OpenHands 部分解读
+
+方案说：
+
+```bash
+git rev-parse HEAD
+```
+
+这一步很重要。OpenHands Benchmarks 官方仓库目前还处于迁移状态，README 明确提示正在从 OpenHands V0 迁移到 V1 的 Software Agent SDK 基础设施。([GitHub][3])
+
+所以你必须记录：
+
+```text
+OpenHands/benchmarks commit
+OpenHands SDK commit
+llama.cpp commit/build number
+模型 GGUF 文件名和 hash
+CUDA/driver 版本
+Docker Desktop 版本
+```
+
+否则以后很难复现实验结果。
+
+---
+
+# 9. `host.docker.internal` 这一步为什么重要？
+
+方案里有：
+
+```bash
+docker run --rm curlimages/curl http://host.docker.internal:8080/v1/models \
+  -H "Authorization: Bearer local-llm"
+```
+
+这是关键验收。
+
+因为你的调用链是：
+
+```text
+OpenHands container
+→ Docker network
+→ host.docker.internal
+→ Windows llama-server
+```
+
+如果这一步不通，后面 OpenHands 会一直报：
+
+```text
+connection refused
+timeout
+model unavailable
+```
+
+如果 `host.docker.internal` 不通，可以尝试：
+
+```bash
+cat /etc/resolv.conf
+```
+
+查看 WSL 的 nameserver，或者使用 Windows 主机在 WSL 中可见的 IP。
+但 Docker Desktop + WSL2 正常情况下，`host.docker.internal` 通常是最方便的。
+
+---
+
+# 10. OpenHands 推理命令解读
+
+方案中：
+
+```bash
+uv run swebench-infer .llm_config/qwen36_iq3_llamacpp.json \
+  --dataset princeton-nlp/SWE-bench_Verified --split test \
+  --workspace docker --num-workers 1 --max-iterations 100 \
+  --output-dir runs/qwen36_iq3_verified_pass1
+```
+
+这一步是让 OpenHands 对每个 Verified instance 做 agent 推理：
+
+```text
+读取 issue
+→ 准备 repo
+→ 让 agent 看文件 / 执行命令 / 修改代码
+→ 生成 patch
+→ 保存 output.jsonl
+```
+
+`--num-workers 1` 是正确的。你的瓶颈是：
+
+```text
+16GB 显存
+24K context
+Docker 资源
+单模型服务
+```
+
+并发跑多个 instance 很容易炸。
+
+`--max-iterations 100` 是一个合理的 pass@1 首轮配置。
+它的含义不是模型只输出 100 tokens，而是 agent 最多执行 100 步左右的交互/行动。更高的 iteration 可能提高 resolved rate，但会大幅增加耗时。
+
+---
+
+# 11. 评测命令解读
+
+方案中：
+
+```bash
+uv run swebench-eval runs/qwen36_iq3_verified_pass1/output.jsonl \
+  --dataset princeton-nlp/SWE-bench_Verified \
+  --output-file runs/qwen36_iq3_verified_pass1/results.swebench.jsonl
+```
+
+这一步不是让模型继续推理，而是：
+
+```text
+读取 OpenHands 生成的 patch
+→ 转成 SWE-bench prediction 格式
+→ 在 Docker 环境里应用 patch
+→ 跑 FAIL_TO_PASS / PASS_TO_PASS 测试
+→ 输出是否 resolved
+```
+
+SWE-bench Verified 数据里包含 `FAIL_TO_PASS` 和 `PASS_TO_PASS` 字段，前者是 PR 修复后应该从失败变通过的测试，后者是修复前后都应该通过的回归测试。([Hugging Face][2])
+
+这也是 SWE-bench 和普通代码生成 benchmark 的本质区别：
+**不是看 patch 像不像，而是跑测试。**
+
+---
+
+# 12. 这个方案的优点
+
+## 优点 1：结构清晰
+
+它把任务拆成：
+
+```text
+模型服务
+Agent 推理
+Docker 评测
+结果归档
+```
+
+这是正确的 SWE-bench 实验范式。
+
+## 优点 2：本机资源使用现实
+
+选 `UD-IQ3_XXS` 是为了让 27B 模型能塞进 16GB 显存。
+用 `--parallel 1`、KV cache 量化、单 worker，也符合 5070 Ti 的资源边界。
+
+## 优点 3：有完整验收流程
+
+它要求检查：
+
+```text
+nvidia-smi
+docker hello-world
+/v1/models
+/v1/chat/completions
+smoke instances
+非空 patch
+swebench-eval pass/fail
+```
+
+这个测试计划是对的，能避免你直接全量跑几天后才发现配置错了。
+
+## 优点 4：结果可恢复
+
+全量 500 题多天级任务，必须保存：
+
+```text
+output.jsonl
+logs
+patches
+results.swebench.jsonl
+llama-server 参数
+OpenHands commit
+```
+
+这个意识很重要。
+
+---
+
+# 13. 这个方案的主要风险
+
+## 风险 1：IQ3 量化质量可能拖累修复率
+
+`UD-IQ3_XXS` 是为了省显存，不是为了最高代码质量。它可能出现：
+
+```text
+定位文件错误
+patch 格式错误
+长上下文引用错乱
+多轮 agent 走偏
+测试失败后修不回来
+```
+
+所以它适合跑通流程，但不一定适合冲分。
+
+后续你可以比较：
+
+```text
+UD-IQ3_XXS
+Q3_K_M
+UD-Q3_K_XL
+IQ4_XS
+```
+
+其中我更看好：
+
+```text
+Q3_K_M + 8K/16K context
+```
+
+可能比：
+
+```text
+UD-IQ3_XXS + 24K context
+```
+
+更稳定。
+
+---
+
+## 风险 2：24K context 仍可能不够
+
+SWE-bench Verified 的很多任务需要跨文件理解。OpenHands 的工具调用历史也会不断膨胀。
+
+24K 是折中，但不是非常宽裕。
+如果 agent 日志太长，你会看到：
+
+```text
+context overflow
+prompt truncated
+tool history 被截断
+patch 生成缺少前文
+```
+
+这时应该优先优化：
+
+```text
+max_tokens 降到 4096
+减少无效工具调用
+限制 shell 输出长度
+限制文件读取长度
+增加 repo 搜索质量
+```
+
+而不是盲目把 `-c` 拉到 100K。
+
+---
+
+## 风险 3：OpenHands 命令可能随版本变化
+
+OpenHands Benchmarks 仓库明确提示正在迁移到 V1 SDK。([GitHub][3])
+所以你方案里的：
+
+```bash
+swebench-infer
+swebench-eval
+validate-cfg
+build_images
+```
+
+这些命令需要以你 clone 下来的实际版本为准。
+
+建议每一步都先跑：
+
+```bash
+uv run swebench-infer --help
+uv run swebench-eval --help
+uv run validate-cfg --help
+```
+
+不要完全依赖笔记里的命令。
+
+---
+
+## 风险 4：Windows ↔ WSL2 ↔ Docker 网络不稳定
+
+最容易卡在：
+
+```text
+Docker 容器访问不到 Windows llama-server
+```
+
+所以 `curl /v1/models` 是必须做的。
+另外 llama-server 需要监听：
+
+```text
+--host 0.0.0.0
+```
+
+不能只监听 `127.0.0.1`，否则 Docker 容器可能访问不到。
+
+---
+
+## 风险 5：全量时间会非常长
+
+500 题，每题 OpenHands 可能几十分钟，甚至失败重试。
+单 worker 下，多天级是合理预期。
+
+一个更现实的实验节奏是：
+
+```text
+smoke 2 题：确认链路
+10 题：确认输出质量
+50 题：估计 resolved rate 和平均耗时
+500 题：正式 pass@1
+```
+
+---
+
+# 14. 我建议你修改的地方
+
+## 修改 1：`max_tokens` 从 16384 降到 4096 或 8192
+
+推荐：
+
+```json
+{
+  "model": "openai/qwen3.6-27b-iq3xxs",
+  "base_url": "http://host.docker.internal:8080/v1",
+  "api_key": "local-llm",
+  "temperature": 0.2,
+  "top_p": 0.95,
+  "max_tokens": 4096
+}
+```
+
+理由：给输入上下文留更多空间。
+
+---
+
+## 修改 2：`-ngl auto` 如果失败，改成 `-ngl 99`
+
+```powershell
+-ngl 99
+```
+
+比 `auto` 更兼容。
+
+---
+
+## 修改 3：先不要全量 build 所有镜像
+
+先跑 smoke instances，避免一开始构建/拉取大量镜像。
+
+你应该先准备一个：
+
+```text
+smoke_instances.txt
+```
+
+里面放 1-2 个 instance id。
+
+---
+
+## 修改 4：记录模型文件 hash
+
+建议在 Windows PowerShell：
+
+```powershell
+Get-FileHash D:\models\qwen3.6\Qwen3.6-27B-UD-IQ3_XXS.gguf -Algorithm SHA256
+```
+
+否则以后你换了模型文件或重新下载，很难保证一致。
+
+---
+
+## 修改 5：增加失败分类统计
+
+跑完后不要只看 resolved 数，还要统计：
+
+```text
+empty patch
+invalid patch
+agent timeout
+llama-server timeout
+context overflow
+Docker build failure
+test timeout
+OOM
+connection error
+```
+
+这些比单纯分数更有价值。
+
+---
+
+# 15. 我对这个方案的最终判断
+
+这个方案可以概括为：
+
+```text
+可运行性：中高
+工程复杂度：高
+本机资源压力：高
+冲官方分数可能性：低
+做本地复现实验价值：高
+```
+
+它适合你的目标：
+
+```text
+想在 5070 Ti 上真实跑一次 SWE-bench Verified
+想验证本地 Qwen3.6-27B GGUF 能不能做代码修复 agent
+想积累 OpenHands + SWE-bench harness 经验
+想后续比较不同量化模型 / context / scaffold
+```
+
+但它不适合期待：
+
+```text
+直接复现 Qwen 官方 77.2
+一天内跑完 Verified 全量
+5070 Ti 单卡稳定跑高并发
+IQ3 量化还能保持官方级代码修复能力
+```
+
+我的建议执行顺序是：
+
+```text
+第一步：跑通 llama-server /v1/models 和 chat completion
+第二步：Docker 容器 curl 到 Windows 模型服务
+第三步：OpenHands 跑 1 个 smoke instance
+第四步：swebench-eval 评测这个 patch
+第五步：跑 10 个 instance
+第六步：调 max_tokens/context/iteration
+第七步：再跑 50 或 500
+```
+
+一句话总结：
+**这个方案是一个合理但很吃资源的本机 SWE-bench Verified 实验方案；它的价值在于跑通完整本地评测链路，而不是直接复现官方高分。最需要调整的是把 OpenHands 的 `max_tokens` 从 16384 降下来，并先用 smoke subset 验证 Windows llama-server、WSL2、Docker 和 OpenHands 之间的链路。**
+
+[1]: https://www.swebench.com/SWE-bench/guides/evaluation/ "Evaluation - SWE-bench"
+[2]: https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified "princeton-nlp/SWE-bench_Verified · Datasets at Hugging Face"
+[3]: https://github.com/OpenHands/benchmarks "GitHub - OpenHands/benchmarks: Evaluation harness for OpenHands V1. · GitHub"
+[4]: https://huggingface.co/Qwen/Qwen3.6-27B?utm_source=chatgpt.com "Qwen/Qwen3.6-27B"
+[5]: https://github.com/ggml-org/llama.cpp/blob/master/docs/multimodal.md "llama.cpp/docs/multimodal.md at master · ggml-org/llama.cpp · GitHub"
